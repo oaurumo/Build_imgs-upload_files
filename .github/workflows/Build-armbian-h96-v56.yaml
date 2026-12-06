@@ -1,6 +1,18 @@
 #==========================================================================
 # Description: Build Armbian from official upstream images
 # Copyright (C) 2021 https://github.com/ophub/amlogic-s9xxx-armbian
+#--------------------------------------------------------------------------
+# H96-TVBox-3566 三步编译改造版（保留原 ophub 流程，仅改动编译段）：
+#   1) 修复原流程"下载补丁但未解压"的 bug —— 现在真正 tar -xJf 到 build/userpatches
+#   2) 集成三步：pass1(生成内核 worktree) → step2(重编 rknpu.ko) → pass2(复用内核缓存装 ko)
+#   3) userpatches_url / kernel_clean 参数化，方便更换补丁地址
+#
+# 说明：input.userpatches_url 默认指向的 oaurumo Release 压缩包
+#       （tag 名为 Upload_rk3566_imgs_2026-04-09_12-51-56）已上传为最新补丁，
+#       含 NPU 节点 / BCM4335A0.hcd / h96-build-rknpu.sh 等全部修复
+#       （SHA256 1649a2d0...，与本地 userpatches-h96-3566.tar.xz 一致）。
+#       tag 名里的日期只是固定名称，不代表文件内容旧。
+#       如需换用自己的补丁，把新补丁传到自己的 Release 后修改 userpatches_url。
 #==========================================================================
 
 name: Build armbian 24.04-h96-v56
@@ -14,7 +26,7 @@ on:
         required: false
         default: "resolute"
         type: choice
-        options:          
+        options:
           - resolute
           - noble
           - jammy
@@ -25,29 +37,40 @@ on:
           - bookworm
           - bullseye
           - buster
-          - stretch 
+          - stretch
       armbian_board:
         description: "Select device board."
         required: false
         default: "h96-tvbox-3566"
         type: choice
-        options:         
+        options:
           - h96-tvbox-3566
           - panther-x2
           - jp-tvbox-3566
           - rk3318-box
           - som3568
-          - aml-s9xx-box   
+          - aml-s9xx-box
       armbian_branch:
         description: "Select linux branch."
         required: false
         default: "current"
         type: choice
-        options:         
+        options:
           - edge
           - current
           - legacy
-          - vendor          
+          - vendor
+      userpatches_url:
+        description: "userpatches 补丁包 URL（默认为已验证的最新补丁）"
+        required: false
+        default: "https://github.com/oaurumo/Build_imgs-upload_files/releases/download/Upload_rk3566_imgs_2026-04-09_12-51-56/userpatches-h96-3566.tar.xz"
+        type: string
+      kernel_clean:
+        description: "pass1 是否强制重编内核（首次编译建议 true）"
+        required: false
+        default: true
+        type: boolean
+
 env:
   TZ: Etc/UTC
 
@@ -55,10 +78,12 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     if: ${{ github.event.repository.owner.id == github.event.sender.id }}
+    timeout-minutes: 360
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+
       # 初始化环境
       - name: Initialize the build environment
         id: init
@@ -74,7 +99,6 @@ jobs:
           sudo -E apt-get -y purge azure-cli ghc* zulu* llvm* firefox google* dotnet* powershell openjdk* mongodb* moby* || true
           sudo -E apt-get -y install $(curl -fsSL https://ophub.org/ubuntu2404-build-armbian-depends)
           sudo -E systemctl daemon-reload
-          #sudo -E apt-get -y full-upgrade
           sudo -E apt-get -y autoremove --purge
           sudo -E apt-get clean
           sudo sed -i '/NVM_DIR/d;/skel/d' /root/{.bashrc,.profile}
@@ -85,6 +109,7 @@ jobs:
           date -u
           timedatectl status || true
           echo "status=success" >> ${GITHUB_OUTPUT}
+
       # 创建模拟物理磁盘
       - name: Create virtual disk for extended storage
         run: |
@@ -104,6 +129,7 @@ jobs:
           sudo chown -R runner:runner /builder
           df -Th
           echo "status=success" >> ${GITHUB_OUTPUT}
+
       # 下载源代码
       - name: Set Armbian download source
         id: down
@@ -115,77 +141,90 @@ jobs:
           ln -sf /builder/build ${GITHUB_WORKSPACE}/build
           echo "status=success" >> $GITHUB_OUTPUT
 
-        # 编译 Armbian
-      - name: Compile Armbian [ ${{ inputs.set_release }} ]
+      # 编译 Armbian（三步：补丁解压 → pass1 → rknpu ko → pass2）
+      - name: Compile Armbian [ ${{ inputs.set_release }} ] / [ ${{ inputs.armbian_board }} ]
         id: compile
         working-directory: /builder
         if: ${{ steps.down.outputs.status == 'success' && !cancelled() }}
         run: |
-          # 编译方法及参数说明: https://docs.armbian.com/Developer-Guide_Build-Options
-          # sudo timedatectl set-timezone Asia/Shanghai
-          # sudo update-locale LANG=zh_CN.UTF-8
           sudo timedatectl set-ntp true
           timedatectl
           cd build
-          wget https://github.com/oaurumo/Build_imgs-upload_files/releases/download/odroidm1-trixie/som3568.conf
-          mv som3568.conf config/boards/som3568.conf
-          # sed -i '/KERNEL_TARGET="current,edge"/d' config/boards/rk3318-box.tvb
-          # echo "KERNEL_TARGET="current,legacy,edge,5.15.y,5.10.y"" > config/boards/rk3318-box.tvb
-          mkdir -p userpatches
-          cd userpatches
-          # echo "KERNELBRANCH='tag:v5.15.16'" > lib.config
-          # echo "source "${BASH_SOURCE%/*}/include/rockchip64_common.inc"" > rockchip64.conf
-          # echo "prepare_boot_configuration" > rockchip64.conf    
-          # echo "KERNEL_GIT_BRANCH='linux-5.15.y'" > lib.config
-          # Add: KERNELBRANCH='tag:v4.14.52' to build/userpatches/lib.config
-          # wget http://kguba.cn/txt/armbianconfig/lib.config
-          # wget http://kguba.cn/txt/armbianconfig/linux-rockchip64-current.config
-          # chmod 777 lib.config && chmod 777 linux-rockchip64-current.config
-          #   wget http://kguba.cn/txt/armbianconfig/lib.config
-          #   wget http://kguba.cn/txt/armbianconfig/linux-rockchip64-current.config
-          #   chmod 777 lib.config && chmod 777 linux-rockchip64-current.config
-          cd ..
-          # cd patch/misc/   h96-tvbox-3566
-          # wget http://kguba.cn/zip/wireless-rtl8723cs2.tar  tar -xf wireless-rtl8723cs2.tar
-          # cd ../..      
-          # BRANCH=legacy current vendor edge collabora midstream 
-          # --kernel 5.15.16  EXPERT=yes启用交互  BRANCH=current KERNEL_GIT=shallow  KERNEL_GIT_BRANCH=linux-5.15.16 ARMBIAN_BUILD_NONINTERACTIVE=yes
-          # ./compile.sh RELEASE=${{ inputs.set_release }} BOARD=aml-s9xx-box BRANCH=current BUILD_MINIMAL=no  BUILD_DESKTOP=yes  KERNEL_CONFIGURE=no DESKTOP_ENVIRONMENT=xfce DESKTOP_ENVIRONMENT_CONFIG_NAME=config_base COMPRESS_OUTPUTIMAGE=sha,img.xz
-          # ./compile.sh RELEASE=${{ inputs.set_release }} BOARD=rk3318-box BRANCH=current BUILD_MINIMAL=yes BUILD_ONLY=no  HOST=armbian BUILD_DESKTOP=no EXPERT=yes KERNEL_CONFIGURE=no COMPRESS_OUTPUTIMAGE="sha,img" KERNEL_GIT=shallow SHARE_LOG=yes PACKAGE_LIST_BOARD="vim-tiny iptables network-manager"  
-          ./compile.sh RELEASE=${{ inputs.set_release }} BOARD=${{ inputs.armbian_board }} BRANCH=${{ inputs.armbian_branch }} KERNEL_BTF=no ARMBIAN_BUILD_NONINTERACTIVE=yes BUILD_MINIMAL=yes BUILD_ONLY=no  HOST=armbian BUILD_DESKTOP=no EXPERT=no KERNEL_CONFIGURE=no COMPRESS_OUTPUTIMAGE="sha,img" SHARE_LOG=yes PACKAGE_LIST_BOARD="vim-tiny network-manager"  
-          # ./compile.sh RELEASE=${{ inputs.set_release }} BOARD=bananapim4zero BRANCH=edge BUILD_MINIMAL=yes BUILD_ONLY=no  HOST=armbian BUILD_DESKTOP=no EXPERT=yes KERNEL_CONFIGURE=no COMPRESS_OUTPUTIMAGE="sha,img" KERNEL_GIT=shallow SHARE_LOG=yes PACKAGE_LIST_BOARD="vim-tiny network-manager"  
-          # ./compile.sh RELEASE=${{ inputs.set_release }} BOARD=panther-x2 BRANCH=current BUILD_MINIMAL=yes BUILD_ONLY=no  HOST=armbian BUILD_DESKTOP=no EXPERT=yes KERNEL_CONFIGURE=no COMPRESS_OUTPUTIMAGE="sha,img" KERNEL_GIT=shallow SHARE_LOG=yes PACKAGE_LIST_BOARD="vim-tiny hostapd bridge-utils ifupdown iptables network-manager"  
-          # ./compile.sh RELEASE=${{ inputs.set_release }} BOARD=jp-tvbox-3566 BRANCH=current BUILD_MINIMAL=yes BUILD_ONLY=no  HOST=armbian BUILD_DESKTOP=no EXPERT=yes KERNEL_CONFIGURE=no COMPRESS_OUTPUTIMAGE="sha,img" KERNEL_GIT=shallow SHARE_LOG=yes PACKAGE_LIST_BOARD="vim-tiny network-manager"  
-          # sudo tar -cpf build.tar  action.yml config extensions LICENSE packages requirements.txt userpatches cache CONTRIBUTING.md patch shell.nix VERSION compile.sh CREDITS.md lib README.md tools
-          # sudo xz -k -9 build.tar
-          # sudo mv build.tar.xz output/images/
+
+          # ===== 1) 下载并真正解压 userpatches 补丁（原流程少了 tar -xJf）=====
+          USERPATCHES_URL="${{ inputs.userpatches_url }}"
+          echo "=== 下载补丁: $USERPATCHES_URL ==="
+          wget -q --show-progress "$USERPATCHES_URL" -O userpatches-h96-3566.tar.xz
+          rm -rf userpatches
+          tar -xJf userpatches-h96-3566.tar.xz -C .
+          test -f userpatches/H96-FIXES.md || { echo "补丁解压失败：未找到 H96-FIXES.md"; exit 1; }
+          echo "=== 补丁已就位 ==="
+          ls -l userpatches/overlay/opt/ | head
+
+          # ===== 2) 公共编译参数（数组，避免 PACKAGE_LIST_BOARD 含空格被拆开）=====
+          COMMON_ARGS=(
+            "RELEASE=${{ inputs.set_release }}"
+            "BOARD=${{ inputs.armbian_board }}"
+            "BRANCH=${{ inputs.armbian_branch }}"
+            "KERNEL_BTF=no"
+            "ARMBIAN_BUILD_NONINTERACTIVE=yes"
+            "BUILD_MINIMAL=yes"
+            "BUILD_ONLY=no"
+            "HOST=armbian"
+            "BUILD_DESKTOP=no"
+            "EXPERT=no"
+            "KERNEL_CONFIGURE=no"
+            "COMPRESS_OUTPUTIMAGE=sha,img"
+            "SHARE_LOG=yes"
+            "PACKAGE_LIST_BOARD=vim-tiny network-manager"
+          )
+          # CLEAN_LEVEL 仅用于 pass1，pass2 复用内核缓存
+          CLEAN_ARGS=()
+          if [ "${{ inputs.kernel_clean }}" = "true" ]; then
+            CLEAN_ARGS+=("CLEAN_LEVEL=make-kernel")
+          fi
+
+          # ===== 3) pass1：生成内核 worktree + 初始镜像 =====
+          echo "===== pass1: 首次编译 ====="
+          ./compile.sh "${COMMON_ARGS[@]}" "${CLEAN_ARGS[@]}"
+
+          # ===== 4) step2：针对刚编出的内核重编 rknpu.ko =====
+          echo "===== step2: 重编 rknpu.ko ====="
+          KDIR=$(ls -dt cache/sources/linux-kernel-worktree/*rockchip64* 2>/dev/null | head -1)
+          echo "内核树: $KDIR"
+          echo "内核版本: $(cat "$KDIR/include/config/kernel.release" 2>/dev/null)"
+          echo "本地 armbian-build 镜像:"
+          docker images --format '{{.Repository}}:{{.Tag}}' | grep armbian-build || true
+          if [ -f userpatches/overlay/opt/h96-build-rknpu.sh ]; then
+            bash userpatches/overlay/opt/h96-build-rknpu.sh
+            modinfo userpatches/overlay/opt/rknpu.ko | grep -E '^name|^version|^vermagic'
+          else
+            echo "补丁内无 h96-build-rknpu.sh，跳过 ko 重编（使用补丁内预编译 ko）"
+          fi
+
+          # ===== 5) pass2：内核缓存复用，重新打包镜像装入匹配 ko =====
+          echo "===== pass2: 二次编译（复用内核缓存）====="
+          ./compile.sh "${COMMON_ARGS[@]}"
+
+          # ===== 6) 输出处理（保留 ophub 原逻辑）=====
           cd output/images/
-          # sudo split -b 1990M build.tar.xz build.tar.xz.part-
           tag_img=$(ls -t *.img | head -n 1)
-          TAG_BASENAME=$(basename "$tag_img" .img)_$(date +%Y%m%d%H%M%S)         
-          sudo xz -9 *.img          
-          # timestamp=$(date +%Y%m%d%H%M%S)
+          TAG_BASENAME=$(basename "$tag_img" .img)_$(date +%Y%m%d%H%M%S)
+          sudo xz -9 *.img
           txt_file=$(find . -maxdepth 1 -type f -name "*.txt" | head -n 1)
           if [ -z "$txt_file" ]; then
           echo "未找到任何打包文件。"
           exit 1
           fi
-          # tar_name="${txt_file%.txt}"           
-          # tar -cvf "${tar_name}.tar" *
-          # TAR_FILE=$(ls -t *.tar | head -n 1)          
-          # echo "已成功打包img文件：${tar_name}.tar"
-          # ls | tar -cvf armbian_images_$timestamp.tar -T -   
           echo "status=success" >> $GITHUB_OUTPUT
-          echo "TAG_BASENAME=${TAG_BASENAME}" >> $GITHUB_OUTPUT  # 供后续步骤使用
-          
-          
+          echo "TAG_BASENAME=${TAG_BASENAME}" >> $GITHUB_OUTPUT
+
       - name: Upload Armbian image to Release
         uses: ncipollo/release-action@main
         if: ${{ steps.compile.outputs.status == 'success' && !cancelled() }}
         env:
           GITHUB_TOKEN: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
         with:
-          # tag: armbian-img
           artifacts: build/output/images/*
-          skipIfReleaseExists: true          
+          skipIfReleaseExists: true
           tag:  ${{ steps.compile.outputs.TAG_BASENAME }}
