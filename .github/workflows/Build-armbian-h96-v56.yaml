@@ -63,7 +63,7 @@ on:
       userpatches_url:
         description: "userpatches 补丁包 URL（默认为已验证的最新补丁）"
         required: false
-        default: "https://github.com/oaurumo/Build_imgs-upload_files/releases/download/Upload_rk3566_imgs_2026-04-09_12-51-56/userpatches-h96-3566.tar.xz"
+        default: "https://github.com/oaurumo/Build_imgs-upload_files/releases/download/Upload_rk3566_imgs_2026-04-09_12-51-56/userpatches-h96-3566-fixed.tar.xz"
         type: string
       kernel_clean:
         description: "pass1 是否强制重编内核（首次编译建议 true）"
@@ -162,11 +162,14 @@ jobs:
           ls -l userpatches/overlay/opt/ | head
 
           # ===== 2) 公共编译参数（数组，避免 PACKAGE_LIST_BOARD 含空格被拆开）=====
+          # KERNEL_BTF 必须与本地成功镜像一致(yes)：no 会改变内核模块 ABI，
+          # 导致预编译 rknpu.ko 加载时空指针崩溃(populate_error_injection_list)，
+          # 实测 GHA 用 no 编译的 noble 镜像 NPU/BT 全失效。
           COMMON_ARGS=(
             "RELEASE=${{ inputs.set_release }}"
             "BOARD=${{ inputs.armbian_board }}"
             "BRANCH=${{ inputs.armbian_branch }}"
-            "KERNEL_BTF=no"
+            "KERNEL_BTF=yes"
             "ARMBIAN_BUILD_NONINTERACTIVE=yes"
             "BUILD_MINIMAL=yes"
             "BUILD_ONLY=no"
